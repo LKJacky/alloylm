@@ -240,7 +240,7 @@ class SwaCacheManager(Cache):
         if self.window_size == -1:
             self.max_batch_size = (
                 (self.total_num_blocks * self.block_size)
-                // max(self.block_size, 1024)
+                // max(self.block_size, 4096)
                 // self.pad_size
                 * self.pad_size
             )

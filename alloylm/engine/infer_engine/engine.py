@@ -150,6 +150,9 @@ class InferEngine:
     def get_server_ip(self):
         return self.url
 
+    def get_max_infer_batch_size(self):
+        return self.scheduler_server.cache.max_infer_batch_size
+
 
 class SPMDInferConfig(PydanticBaseModel):
     llm_config: AlloyLMModelConfig
