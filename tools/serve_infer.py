@@ -41,6 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Serve an alloylm model behind the OpenAI-compatible API.")
     parser.add_argument("--model-path", required=True, help="local path or HF id of the model to serve")
     parser.add_argument("--port", type=int, default=8000, help="port of the API server")
+    parser.add_argument("--work-dir", default=None, help="directory for infer_engine.log")
     parser.add_argument("--model-name", default="ALLOYLM", help="model id reported by /v1/models")
     parser.add_argument("--max-prefill-length", type=int, default=16 * 1024)
     parser.add_argument("--memory-usage", type=float, default=0.6, help="fraction of GPU memory for the KV cache")
@@ -80,6 +81,7 @@ def build_engine(args: argparse.Namespace) -> SPMDActor:
                     memory_usage=args.memory_usage,
                     max_prefill_length=args.max_prefill_length,
                     port=args.port,
+                    work_dir=args.work_dir,
                     tool_pattern=args.tool_pattern,
                     thinking_pattern=args.thinking_pattern,
                     chat_template=args.chat_template,

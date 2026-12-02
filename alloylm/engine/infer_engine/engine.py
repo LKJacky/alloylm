@@ -10,8 +10,8 @@ from transformers import AutoTokenizer
 
 from alloylm.engine.infer_engine.proxy_server import ProxyServer
 from alloylm.engine.model import AlloyLMModelConfig
-from alloylm.engine.train_engine.utils import get_engine_logger as get_logger
-from alloylm.utils import get_free_port
+from alloylm.engine.train_engine.utils import engine_logger_name
+from alloylm.utils import get_free_port, get_logger
 
 from .api_server import APIServer
 from .scheduler import SchedulerServer
@@ -28,6 +28,8 @@ class InferEngineConfig(PydanticBaseModel):
     sampler_batch_size: int = 64
     port: int | None = None
     proxy_url: str | None = None
+    # Where this engine writes its log. None keeps stdout-only logging, as before.
+    work_dir: str | None = None
 
     tool_pattern: str | None = None
     thinking_pattern: str | None = None
@@ -44,10 +46,15 @@ class InferEngine:
 
         # scheduler server
         task_queue = Queue()
+        if engine_config.work_dir is not None:
+            self.logger = get_logger(
+                engine_logger_name(),
+                path=os.path.join(engine_config.work_dir, f"infer_rank{dist.get_rank()}.log"),
+                output_to_stdout=False,
+            )
 
         cache = model.create_cache(memory_usage=engine_config.memory_usage)
         real_vocab_size = model.get_real_vocab_size(tokenizer)
-        self.logger = get_logger()
         self.logger.info(f"Real vocab size: {real_vocab_size}")
         self.scheduler_server = SchedulerServer(
             model=model,
