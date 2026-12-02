@@ -10,7 +10,7 @@ import pandas as pd
 import tqdm
 from pydantic import BaseModel
 
-from alloylm.algorithm.base import Dataset, DatasetConfig, TaskData, TaskItem
+from alloylm.algorithm.base import Dataset, DatasetConfig, TaskItem
 from alloylm.utils import get_logger
 
 DEFAULT_MODEL_NAME = "ALLOYLM"
@@ -19,8 +19,8 @@ DEFAULT_MODEL_NAME = "ALLOYLM"
 def load_jsonl_ids(path: str) -> set[str]:
     """The ids of a jsonl file, one line at a time.
 
-    A resume only needs to know which samples are done; reading them into a list of
-    dicts first held the whole 20 GB file in memory for no reason.
+    A resume only needs to know which samples are done; reading them into a list of dicts first held the whole 20 GB
+    file in memory for no reason.
     """
     ids: set[str] = set()
     torn = 0
@@ -39,7 +39,8 @@ def load_jsonl_ids(path: str) -> set[str]:
 
 
 def load_jsonl(path: str) -> list[dict]:
-    """Every complete line of a jsonl file; a killed run can leave one truncated line.
+    """Every complete line of a jsonl file; a killed run can leave one
+    truncated line.
 
     A single half-written record used to abort the whole resume with
     ``JSONDecodeError: Unterminated string``, so a torn tail is skipped and counted
@@ -315,7 +316,9 @@ class EvalRunner:
             df = pd.DataFrame(columns=list(results[0].model_dump(exclude="task_data").keys()))
             for result in results:
                 df = pd.concat([df, pd.DataFrame([result.model_dump(exclude="task_data")])], ignore_index=True)
-            self.logger.info(df.to_markdown(index=False))
+            self.logger.info(
+                "\n" + df.to_markdown(index=False)
+            )  # print table in a new line to avoid the header of log line
         self.logger.info(f"Evaluation use {int(time.time() - t0)} seconds\nEvaluation Results:")
 
         # For single-dataset backward compatibility, return the single summary directly
