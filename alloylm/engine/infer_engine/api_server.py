@@ -105,7 +105,7 @@ class ChatCompletionRequest(BaseModel):
     model: str
 
     messages: Union[str, List[Dict[str, Any]]] = Field(examples=[[{"role": "user", "content": "hi"}]])  # noqa
-    temperature: float | None = 0.7
+    temperature: float | None = 1.0
     top_p: float | None = 1.0
     tools: list[ChatCompletionToolUnionParam] | None = Field(default=None, examples=[None])
     stop: Optional[Union[str, List[str]]] = Field(default=None, examples=[None])  # noqa
@@ -129,6 +129,9 @@ class ChatCompletionRequest(BaseModel):
     def clean(self):
         if self.max_completion_tokens is not None and self.max_tokens is not None:
             get_logger().warning("Both max_completion_tokens and max_tokens are provided, using max_completion_tokens")
+        if self.temperature == 0.0:
+            self.top_k = 1
+            self.temperature = 1.0
         self.max_completion_tokens = self.max_completion_tokens if self.max_completion_tokens else self.max_tokens
 
 
