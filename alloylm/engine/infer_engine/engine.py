@@ -46,12 +46,14 @@ class InferEngine:
 
         # scheduler server
         task_queue = Queue()
-        if engine_config.work_dir is not None:
-            self.logger = get_logger(
-                engine_logger_name(),
-                path=os.path.join(engine_config.work_dir, f"infer_rank{dist.get_rank()}.log"),
-                output_to_stdout=False,
-            )
+
+        self.logger = get_logger(
+            engine_logger_name(),
+            path=None
+            if engine_config.work_dir is None
+            else os.path.join(engine_config.work_dir, f"infer_rank{dist.get_rank()}.log"),
+            output_to_stdout=engine_config.work_dir is None,
+        )
 
         cache = model.create_cache(memory_usage=engine_config.memory_usage)
         real_vocab_size = model.get_real_vocab_size(tokenizer)
