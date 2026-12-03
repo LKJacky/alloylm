@@ -8,6 +8,7 @@ import traceback
 import aiohttp
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel as PydanticBaseModel
 
 from alloylm.engine.infer_engine.utils import session_id_from_api_key
@@ -37,6 +38,41 @@ async def simple_forward_request(request_content: dict, url):
             return json.loads(text)
         except Exception:  # noqa
             return text
+
+
+async def streaming_forward_request(request_content: dict, url, on_done=None):
+    """Forward one streaming response, closing the upstream when the stream
+    ends."""
+    session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
+    response = None
+    try:
+        response = await session.post(url, json=request_content, timeout=7200)
+        if response.status != 200:
+            detail = await response.text()
+            raise HTTPException(status_code=response.status, detail=detail)
+    except BaseException:
+        if response is not None:
+            response.release()
+        await session.close()
+        if on_done is not None:
+            on_done()
+        raise
+
+    async def body():
+        try:
+            async for chunk in response.content.iter_any():
+                yield chunk
+        finally:
+            response.release()
+            await session.close()
+            if on_done is not None:
+                on_done()
+
+    return StreamingResponse(
+        body(),
+        status_code=response.status,
+        media_type=response.headers.get("content-type"),
+    )
 
 
 PROXY_METHOD_MAPPING = {"default": simple_forward_request}
@@ -110,6 +146,17 @@ class ProxyServer:
         if model in self.servers and url in self.servers[model]:
             self.servers[model][url] -= 1  # Decrement running count
 
+    def take_server(self, request_content):
+        """Reserve the least-busy server for this request's model."""
+        model_name = request_content.get("model", self.servers.keys().__iter__().__next__())
+        server_url = self.acquire_server_url(model_name)
+        if server_url is None:
+            raise HTTPException(
+                status_code=500,
+                detail=f"No available server for the requested model: {model_name}",
+            )
+        return model_name, server_url
+
     # execute
 
     # apis
@@ -151,13 +198,27 @@ class ProxyServer:
         session_id = self.resolve_session_id(request, request_content)
         if session_id is not None:
             if session_id not in self.interactive_sessions:
-                model_name = request_content.get("model", self.servers.keys().__iter__().__next__())
-                server_url = self.acquire_server_url(model_name)
+                model_name, server_url = self.take_server(request_content)
                 self.interactive_sessions[session_id] = (model_name, server_url)
             model_name, server_url = self.interactive_sessions[session_id]
         else:
             server_url = None
             model_name = None
+
+        stream = request_content.get("stream") is True
+        if stream:
+            manage_url = server_url is None
+            if manage_url:
+                model_name, server_url = self.take_server(request_content)
+            release_session = session_id is not None and len(request_content.get("messages", [])) == 0
+
+            def release():
+                if manage_url or release_session:
+                    self.release_server_url(model_name, server_url)
+                if release_session:
+                    self.interactive_sessions.pop(session_id, None)
+
+            return await streaming_forward_request(request_content, server_url + "/v1/chat/completions", release)
         try:
             return await self.transmit(request, post_url="v1/chat/completions", server_url=server_url)
         finally:
@@ -176,8 +237,7 @@ class ProxyServer:
                 self.interactive_sessions.pop(session_id)
                 self.release_server_url(model_name, server_url)
         elif request_content.get("interactive_mode", False) is True:
-            model_name = request_content.get("model", self.servers.keys().__iter__().__next__())
-            server_url = self.acquire_server_url(model_name)
+            model_name, server_url = self.take_server(request_content)
             self.interactive_sessions[session_id] = (model_name, server_url)
         else:
             server_url = None  # not in interactive mode, normal acquire
@@ -193,8 +253,7 @@ class ProxyServer:
             if session_id in self.interactive_sessions:
                 model_name, server_url = self.interactive_sessions[session_id]
             else:
-                model_name = request_content.get("model", self.servers.keys().__iter__().__next__())
-                server_url = self.acquire_server_url(model_name)
+                model_name, server_url = self.take_server(request_content)
                 self.interactive_sessions[session_id] = (model_name, server_url)
         else:
             server_url = None  # not in interactive mode, normal acquire
@@ -217,13 +276,7 @@ class ProxyServer:
         model_name = None
         try:
             if manage_url:
-                model_name = request_content.get("model", self.servers.keys().__iter__().__next__())
-                server_url = self.acquire_server_url(model_name)
-            if server_url is None:
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"No available server for the requested model: {model_name}",
-                )
+                model_name, server_url = self.take_server(request_content)
 
             # Create task and wait with disconnect check
             return await self.method(request_content, server_url + "/" + post_url)
