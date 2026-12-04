@@ -278,9 +278,11 @@ let fullTexts = new Map();
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-function escTrunc(s, limit = 4000) {
+const TRUNC_LIMIT = __TRUNC_LIMIT__;
+
+function escTrunc(s, limit = TRUNC_LIMIT) {
   s = String(s);
-  if (s.length <= limit) return esc(s);
+  if (limit <= 0 || s.length <= limit) return esc(s);
   const id = 'ft' + fullTexts.size;
   const headLength = Math.ceil(limit / 2);
   const tailLength = Math.floor(limit / 2);
@@ -478,9 +480,8 @@ loadFiles();
 """
 
 
-def run_web(files: list[str], host: str, port: int) -> None:
+def run_web(files: list[str], host: str, port: int, limit: int) -> None:
     """Serve the lazily indexed files on http://host:port."""
-    import webbrowser
 
     import uvicorn
     from fastapi import FastAPI, HTTPException
@@ -488,12 +489,13 @@ def run_web(files: list[str], host: str, port: int) -> None:
 
     file_names = display_paths(files)
     stores = [JsonlStore(path) for path in files]
+    index_html = INDEX_HTML.replace("__TRUNC_LIMIT__", str(limit))
 
     app = FastAPI()
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        return INDEX_HTML
+        return index_html
 
     @app.get("/api/files")
     def api_files():
@@ -546,7 +548,15 @@ def main() -> int:
     parser.add_argument("--plain", action="store_true", help="print records to stdout instead of launching a UI")
     parser.add_argument("--host", default="127.0.0.1", help="web UI bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="web UI port (default 8765)")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=4000,
+        help="max characters shown per message before truncation; 0 disables truncation (default 4000)",
+    )
     args = parser.parse_args()
+    if args.limit < 0:
+        parser.error("--limit must be >= 0")
 
     try:
         files = resolve_jsonl_files(args.inputs)
@@ -559,7 +569,7 @@ def main() -> int:
         print_plain(files)
         return 0
 
-    run_web(files, args.host, args.port)
+    run_web(files, args.host, args.port, args.limit)
     return 0
 
 
