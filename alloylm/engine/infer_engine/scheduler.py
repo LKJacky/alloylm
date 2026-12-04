@@ -209,8 +209,13 @@ class SchedulerServer:
             device_sessions.append(idle_session)
 
         infer_items = [item for item in self.prefill_queue if item.session_id == session_id]
-        for item in infer_items:
-            self.prefill_queue.remove(item)
+        if infer_items:
+            # prefill_queue's key includes cache_usage, which changes while
+            # sessions run. remove() relies on the current key and can miss
+            # the element's original position, so rebuild the queue instead.
+            remain = [item for item in self.prefill_queue if item.session_id != session_id]
+            self.prefill_queue.clear()
+            self.prefill_queue.update(remain)
 
         decode_items = [item for item in self.decode_queue if item.session_id == session_id]
         if decode_items:
