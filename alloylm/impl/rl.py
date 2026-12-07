@@ -62,17 +62,6 @@ def remove_last_token_of_entropy_stop_samples(batch: list[TaskData]):
 
 
 def penalty_negative_advantages_per_optimize_step(step_data, negative_scale_factor=NEGATIVE_SCALE_FACTOR):
-    def _all_reduce_in_place(tensor: torch.Tensor, op=dist.ReduceOp.SUM) -> torch.Tensor:
-        if dist.is_available() and dist.is_initialized():
-            reduce_tensor = tensor.cuda()
-            dist.all_reduce(reduce_tensor, op=op)
-            if reduce_tensor is not tensor:
-                tensor.copy_(reduce_tensor.to(tensor.device))
-        return tensor
-
-    def _masked_advantages(batch: dict) -> torch.Tensor:
-        return batch["advantages"][batch["labels"] != -100]
-
     """Scale negative advantages relative to positive ones within a training
     step.
 
@@ -87,29 +76,38 @@ def penalty_negative_advantages_per_optimize_step(step_data, negative_scale_fact
     if not step_data:
         return step_data
 
-    positive_sum = torch.tensor(0.0, device=step_data[0]["advantages"].device)
-    negative_sum = torch.tensor(0.0, device=step_data[0]["advantages"].device)
+    device = step_data[0]["advantages"].device
+    positive_sum = torch.tensor(0.0, device=device)
+    negative_sum = torch.tensor(0.0, device=device)
     for batch in step_data:
-        masked_adv = _masked_advantages(batch)
-        positive_sum += masked_adv[masked_adv > 0].sum()
-        negative_sum += -masked_adv[masked_adv < 0].sum()
-    _all_reduce_in_place(positive_sum, op=dist.ReduceOp.SUM)
-    _all_reduce_in_place(negative_sum, op=dist.ReduceOp.SUM)
-    positive_sum = positive_sum.item()
-    negative_sum = negative_sum.item()
+        masked_advantages = batch["advantages"][batch["labels"] != -100]
+        positive_sum += masked_advantages[masked_advantages > 0].sum()
+        negative_sum += masked_advantages[masked_advantages < 0].sum()
 
-    if positive_sum == 0:
+    if dist.is_available() and dist.is_initialized():
+        if dist.get_backend() == dist.Backend.NCCL:
+            # Step data can still be on CPU, but NCCL reductions require CUDA tensors.
+            reduction_device = torch.device("cuda", torch.cuda.current_device())
+            positive_sum = positive_sum.to(reduction_device)
+            negative_sum = negative_sum.to(reduction_device)
+        dist.all_reduce(positive_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(negative_sum, op=dist.ReduceOp.SUM)
+    positive_sum_value = positive_sum.item()
+    negative_sum_value = negative_sum.item()
+
+    if positive_sum_value == 0:
         for batch in step_data:
             batch["advantages"] = batch["advantages"] * 0.0
         return step_data[:1]
-    if negative_sum == 0:
+    if negative_sum_value == 0:
         return step_data
 
-    negative_scale = positive_sum / -negative_sum
-    for batch in step_data:
-        batch["advantages"] = batch["advantages"].clone()
-        batch["advantages"][batch["advantages"] < 0] *= negative_scale * negative_scale_factor
-
+    if negative_scale_factor < 1.0:
+        negative_scale = positive_sum_value / -negative_sum_value
+        for batch in step_data:
+            batch["advantages"] = batch["advantages"].clone()
+            negative = batch["advantages"] < 0
+            batch["advantages"][negative] *= negative_scale * negative_scale_factor
     return step_data
 
 
