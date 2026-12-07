@@ -5,13 +5,13 @@ import os
 import signal
 import traceback
 
-import aiohttp
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel as PydanticBaseModel
 
 from alloylm.engine.infer_engine.utils import session_id_from_api_key
+from alloylm.server.client import SharedSession
 from alloylm.utils import get_free_port
 from alloylm.engine.train_engine.utils import get_engine_logger as get_logger
 
@@ -29,10 +29,11 @@ def report_error_once(message: str):
 
 
 async def simple_forward_request(request_content: dict, url):
-    async with (
-        aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as client,
-        client.post(url, json=request_content, timeout=7200) as response,
-    ):
+    # The proxy forwards thousands of requests an hour; the process-wide session
+    # keeps the keep-alive connections to the engines instead of opening (and
+    # leaving in TIME_WAIT) one TCP connection per forwarded request.
+    session = await SharedSession.get_session()
+    async with session.post(url, json=request_content, timeout=7200) as response:
         assert response.status == 200, f"Request failed with status {response.status}, {await response.text()}"
         text = await response.text()
         try:
@@ -44,7 +45,7 @@ async def simple_forward_request(request_content: dict, url):
 async def streaming_forward_request(request_content: dict, url, on_done=None):
     """Forward one streaming response, closing the upstream when the stream
     ends."""
-    session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
+    session = await SharedSession.get_session()
     response = None
     try:
         response = await session.post(url, json=request_content, timeout=7200)
@@ -54,7 +55,6 @@ async def streaming_forward_request(request_content: dict, url, on_done=None):
     except BaseException:
         if response is not None:
             response.release()
-        await session.close()
         if on_done is not None:
             on_done()
         raise
@@ -64,8 +64,8 @@ async def streaming_forward_request(request_content: dict, url, on_done=None):
             async for chunk in response.content.iter_any():
                 yield chunk
         finally:
+            # The session outlives the response: only the response is released here.
             response.release()
-            await session.close()
             if on_done is not None:
                 on_done()
 
@@ -323,6 +323,8 @@ class ProxyServer:
             await self.task
             self.task = None
             self.server = None
+            # The session is the process's, not this server's: another user of it may
+            # still be in flight, so stopping the proxy does not close it.
             self.logger.info(f"Proxy server on {self.port} stopped successfully")
 
     async def wait_closed(self):

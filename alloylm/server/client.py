@@ -13,44 +13,41 @@ from pydantic import BaseModel, Field
 
 
 class SharedSession:
-    _session = None
-    _num_using = 0
-    _session_loop = None
+    """The one aiohttp session this process talks to the model with.
+
+    Shared, not reference counted: what is worth keeping is the connection pool
+    behind the session, and a pool only helps if it outlives the request that
+    filled it. A client that is closed simply forgets its handle; the session (and
+    the keep-alive connections to the engines) stay until the process ends. No one
+    component may close it: another may still have a request in flight on it.
+
+    A session belongs to one event loop, so a call from another loop (or after the
+    loop it was made on has closed) replaces it.
+    """
+
+    _session: aiohttp.ClientSession | None = None
+    _loop: asyncio.AbstractEventLoop | None = None
 
     @classmethod
     async def get_session(cls) -> aiohttp.ClientSession:
         loop = asyncio.get_running_loop()
-
-        need_new_session = (
-            cls._session is None
-            or cls._session.closed
-            or cls._session_loop is None
-            or cls._session_loop is not loop
-            or cls._session_loop.is_closed()
-        )
-
-        if need_new_session:
-            # Close old session if possible
+        stale = cls._session is None or cls._session.closed or cls._loop is not loop or cls._loop.is_closed()
+        if stale:
             if cls._session is not None and not cls._session.closed:
                 try:
                     await cls._session.close()
                 except RuntimeError:
-                    # Old loop may already be closed; ignore during recovery
+                    # The loop it was made on is already gone; nothing to close.
                     pass
-
-            connector = aiohttp.TCPConnector(limit=0)
-            cls._session = aiohttp.ClientSession(connector=connector)
-            cls._session_loop = loop
-
-        cls._num_using += 1
+            # limit=0: the engines are addressed through this one pool, and the
+            # caller decides how many requests run at once.
+            cls._session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
+            cls._loop = loop
         return cls._session
 
     @classmethod
     async def release(cls):
-        cls._num_using -= 1
-        if cls._num_using == 0 and cls._session is not None:
-            await cls._session.close()
-            cls._session = None
+        """A client is done with the session; the session itself stays open."""
 
 
 async def cancel_and_wait(future: asyncio.Future, raise_cancelled=False):
@@ -104,7 +101,7 @@ class HighConcurrentClient(AsyncClient):
         self.session = None
 
     async def get_session(self):
-        if self.session is None:
+        if self.session is None or self.session.closed:
             self.session = await SharedSession.get_session()
         return self.session
 
@@ -562,7 +559,7 @@ class HighConcurrentClient(AsyncClient):
             await response.text()
 
     async def get_session(self):
-        if self.session is None:
+        if self.session is None or self.session.closed:
             self.session = await SharedSession.get_session()
         return self.session
 
