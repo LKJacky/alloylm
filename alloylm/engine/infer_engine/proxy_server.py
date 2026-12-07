@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel as PydanticBaseModel
 
 from alloylm.engine.infer_engine.utils import session_id_from_api_key
+from alloylm.utils import get_free_port
 from alloylm.engine.train_engine.utils import get_engine_logger as get_logger
 
 # method
@@ -337,3 +338,107 @@ class ProxyServer:
         print(f"Received signal {signum}, stopping server...")
         await self.stop_server()
         print("Server stopped.")
+
+
+class _RayProxyActor:
+    """The body of the Ray actor: one ProxyServer, started on the loop the actor owns.
+
+    Defined outside Ray's decorator so importing this module never needs ray; the
+    actor class is built in `RayProxyServer.launch`.
+    """
+
+    def __init__(self, port, ip, method):
+        self.proxy = ProxyServer(port, ip, method)
+
+    async def start(self):
+        if not self.proxy.port:
+            self.proxy.port = get_free_port()
+        await self.proxy.launch()
+        # Bind on 0.0.0.0 but tell the caller where it really is: the engines reach the
+        # proxy across the cluster, and 0.0.0.0 is not an address they can dial.
+        import ray
+
+        return ray.util.get_node_ip_address(), self.proxy.port
+
+    async def stop(self):
+        await self.proxy.stop_server()
+
+    async def wait(self):
+        await self.proxy.wait_closed()
+
+
+class RayProxyServer(ProxyServer):
+    """A ProxyServer whose HTTP front runs inside a Ray actor.
+
+    The proxy then lives on a node of the cluster instead of in the driver, which is
+    what an engine started as a Ray actor elsewhere needs: its `/nodes/add` call has to
+    reach an address the whole cluster can dial, and the driver's port is often on
+    another machine or behind a different network.
+
+        proxy = RayProxyServer(port=0, method="default")
+        await proxy.launch()                 # actor started; self.ip / self.port filled
+        engines POST to http://{proxy.get_ip()}:{proxy.port}/nodes/add
+        await proxy.stop_server()
+
+    `port=0` asks the actor to pick a free port on its own node. Everything else --
+    routes, server pool, request forwarding -- is ProxyServer's, unchanged.
+    """
+
+    def __init__(self, port=0, ip="0.0.0.0", method="default", *, num_cpus=1, name=None, pin_to_head=False):
+        super().__init__(port, ip, method)
+        self.num_cpus = num_cpus
+        self.name = name
+        self.pin_to_head = pin_to_head
+        self.actor = None
+
+    async def launch(self):
+        import ray  # local: the module must import on machines that never run ray
+
+        if not ray.is_initialized():
+            raise RuntimeError("RayProxyServer needs a running Ray cluster: call ray.init() first")
+        actor_class = ray.remote(num_cpus=self.num_cpus)(_RayProxyActor)
+        options = {"name": self.name} if self.name is not None else {}
+        if self.pin_to_head:
+            # The caller was handed this address (MASTER_ADDR:port) before the actor started, so
+            # the actor has to run where that address is: the head node, not wherever Ray likes.
+            options["resources"] = {"node:__internal_head__": 0.0001}
+        self.actor = actor_class.options(**options).remote(self.port, self.ip, self.method_name)
+        ip, port = await self.actor.start.remote()
+        self.ip, self.port = ip, port
+        self.logger.info(f"Launched Ray proxy server on {self.ip}:{self.port}")
+        return self
+
+    def get_ip(self):
+        return self.ip
+
+    async def stop_server(self):
+        if self.actor is None:
+            return
+        actor, self.actor = self.actor, None
+        try:
+            await actor.stop.remote()
+        finally:
+            import ray
+
+            ray.kill(actor)
+        self.logger.info(f"Ray proxy server on {self.port} stopped")
+
+    async def wait_closed(self):
+        if self.actor is not None:
+            await self.actor.wait.remote()
+
+
+def proxy_server_for(port, ip="0.0.0.0", method="default"):
+    """The proxy this rank should run: a Ray one when a cluster is already up.
+
+    Ranks other than 0 are told `http://MASTER_ADDR:port` before any proxy has started,
+    so with Ray the proxy is pinned to the head node (where that address lives); without
+    a cluster -- or without ray installed -- a plain in-process server answers instead.
+    """
+    try:
+        import ray
+    except ImportError:
+        return ProxyServer(port, ip, method)
+    if not ray.is_initialized():
+        return ProxyServer(port, ip, method)
+    return RayProxyServer(port, ip, method, pin_to_head=True)

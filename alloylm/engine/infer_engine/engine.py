@@ -8,7 +8,7 @@ from pydantic import BaseModel as PydanticBaseModel
 from torch import distributed as dist
 from transformers import AutoTokenizer
 
-from alloylm.engine.infer_engine.proxy_server import ProxyServer
+from alloylm.engine.infer_engine.proxy_server import proxy_server_for
 from alloylm.engine.model import AlloyLMModelConfig
 from alloylm.engine.train_engine.utils import engine_logger_name
 from alloylm.utils import get_free_port, get_logger
@@ -76,7 +76,7 @@ class InferEngine:
                 if dist.get_rank() == 0:
                     proxy_port = engine_config.port if engine_config.port is not None else get_free_port()
                     proxy_url = f"http://{os.environ.get('MASTER_ADDR')}:{proxy_port}"
-                    self.proxy_server = ProxyServer(port=proxy_port)
+                    self.proxy_server = proxy_server_for(port=proxy_port)
                 else:
                     proxy_url = None
                     self.proxy_server = None
