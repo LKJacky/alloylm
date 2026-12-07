@@ -418,7 +418,7 @@ class TrainTask(Task):
             ultilize_ratio = max(0.01, (0.5 if self.utilize_ratio == -1.0 else self.utilize_ratio) - 0.2)
             max_submit = max(int(self.rollout_bs / ultilize_ratio), len(self.running_futures))
             get_logger().info(
-                f"Async rollout enabled, setting max submit to {max_submit} based on utilize ratio {ultilize_ratio:.4f}, engine semaphore max concurrency {engine_semaphore._value}, current running futures {len(self.running_futures)}"
+                f"Async rollout enabled, setting max submit to {max_submit} based on utilize ratio {ultilize_ratio:.4f}, engine semaphore max concurrency {engine_semaphore._initial_value}, current running futures {len(self.running_futures)}"
             )
             submit_semaphore = asyncio.Semaphore(max_submit)
         else:

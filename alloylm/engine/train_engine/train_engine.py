@@ -747,7 +747,7 @@ class TrainEngine:
             "entropy": total_step_entropy.item(),
             "entropy_std": entropy_std.item(),
             "small_entropy_ratio": count_small_entropy.item() / global_num_tokens.item(),
-            "grad_norm": grad_norm,
+            "grad_norm": grad_norm.item(),
             "lr": self.optimizer.param_groups[0]["lr"],
             "tgs": tgs,
             "tokens": global_num_tokens.item(),
