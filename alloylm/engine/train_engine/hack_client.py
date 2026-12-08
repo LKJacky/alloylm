@@ -139,7 +139,9 @@ class CollectTokenClient:
                 elif item["routed_experts"] is not None:
                     data = base64.b64decode(item["routed_experts"])
                     routed_experts = ray.cloudpickle.loads(data)
-                    ray.internal.free(routed_experts, local_only=False)
+                    # Local handle, dropped at the end of this iteration: Ray's reference
+                    # counting frees the object then.
+                    del routed_experts
 
 
 class Session:

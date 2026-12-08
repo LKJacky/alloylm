@@ -2,8 +2,6 @@ import hashlib
 import json
 from collections import OrderedDict
 
-import ray
-
 from alloylm.utils import get_logger
 
 
@@ -16,12 +14,13 @@ class InferBank:
     def add_raw(self, key, value):
         self.bank[key] = value
         if len(self.bank) > self.max_num_items:
-            _, obj = self.bank.popitem(last=False)
+            # Dropping the entry is the free: popitem() is the last reference we hold, and
+            # Ray reclaims an object once nothing points at it.  Ray 2.60 has no
+            # ray.internal.free left to call (that call used to abort the whole run here).
+            self.bank.popitem(last=False)
             get_logger().warning(
                 f"InferBank reached its {self.max_num_items}-item capacity; evicting the oldest entry"
             )
-            if isinstance(obj, ray.ObjectRef):
-                ray.internal.free(obj)
 
     def add(self, messages, info: dict):
         key = self.hash_messages(messages)
