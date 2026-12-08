@@ -236,7 +236,7 @@ tbody td{padding:5px 8px;border-bottom:1px solid #eaeef2;white-space:nowrap;over
 tbody tr{cursor:pointer}
 tbody tr:hover{background:#f6f8fa}
 tbody tr.sel{background:#ddf4ff}
-.metric{font-weight:700}.ok{color:var(--ok)}.bad{color:var(--bad)}.none{color:var(--dim)}
+.metric{font-weight:700}.ok{color:var(--ok)}.bad{color:var(--bad)}.part{color:#9a6700}.none{color:var(--dim)}
 .meta{color:var(--dim);margin-bottom:14px}
 .meta b{color:var(--fg)}
 .msg{max-width:95%;margin:10px 0 18px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel)}
@@ -337,10 +337,18 @@ async function ensureLoadedFor(i) {
   while (!complete && loaded.length <= i) await loadMore();
 }
 
+function metricText(m) {
+  // The number itself, not a verdict: a LoCoMo answer that earns 0.35 is a different
+  // thing from one that earns nothing, and only the number tells them apart.
+  const value = Number(m);
+  if (!Number.isFinite(value) || value < 0) return '-';
+  return value.toFixed(3);
+}
+
 function metricCell(m) {
-  if (m === 1.0) return '<td class="metric ok">ok</td>';
-  if (m === 0.0) return '<td class="metric bad">bad</td>';
-  return '<td class="metric none">-</td>';
+  const value = Number(m);
+  const cls = !Number.isFinite(value) || value < 0 ? 'none' : (value >= 0.999 ? 'ok' : (value <= 0 ? 'bad' : 'part'));
+  return `<td class="metric ${cls}">${metricText(m)}</td>`;
 }
 
 function renderList() {
@@ -364,7 +372,7 @@ async function openRecord(i) {
 
 const KNOWN_MESSAGE_KEYS = new Set(['role', 'content', 'reasoning_content', 'tool_calls', 'tool_call_id']);
 
-function metricLabel(m) { return m === 1.0 ? 'ok' : (m === 0.0 ? 'bad' : '-'); }
+function metricLabel(m) { return metricText(m); }
 
 function renderDetail(rec) {
   fullTexts.clear();
