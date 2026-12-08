@@ -153,6 +153,7 @@ class Dataset:
 
 class DatasetConfig(BaseModel):
     name: str
+    num_samples: int = -1  # use all items
 
     task_cls: object
     dataset_cls: object
