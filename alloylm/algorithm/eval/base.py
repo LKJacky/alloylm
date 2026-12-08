@@ -10,7 +10,7 @@ import pandas as pd
 import tqdm
 from pydantic import BaseModel
 
-from alloylm.algorithm.base import Dataset, DatasetConfig, TaskItem
+from alloylm.algorithm.base import Dataset, DatasetConfig, TaskData, TaskItem
 from alloylm.utils import get_logger
 
 DEFAULT_MODEL_NAME = "ALLOYLM"
@@ -62,10 +62,88 @@ def load_jsonl(path: str) -> list[dict]:
     return data
 
 
+def truncate_torn_tail(path: str) -> None:
+    """Drop the half-written last line a killed run leaves behind.
+
+    Only the tail is touched: everything before it is complete and worth keeping, and the
+    file can be tens of GB, so the scan walks backwards in chunks instead of reading it.
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size == 0:
+        return
+    keep = 0
+    chunk = 1 << 20
+    with open(path, "rb") as f:
+        f.seek(size - 1)
+        if f.read(1) == b"\n":
+            return
+        pos = size
+        while pos > 0:
+            read = min(chunk, pos)
+            pos -= read
+            f.seek(pos)
+            idx = f.read(read).rfind(b"\n")
+            if idx != -1:
+                keep = pos + idx + 1
+                break
+    with open(path, "r+b") as f:
+        f.truncate(keep)
+
+
+def load_jsonl_results(path: str) -> list[TaskData]:
+    """The finished records of a jsonl file, slimmed down for the summary.
+
+    A resume re-runs only the samples that are missing, so the ones already on disk have to
+    be counted again or the reported metric covers just the remainder.  The transcripts are
+    dropped as each line is read: the summary needs the metric and the token counts, and
+    holding 94k full transcripts cost ~40 GB.
+    """
+    results = []
+    torn = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                torn += 1
+                continue
+            if "id" not in record:
+                torn += 1
+                continue
+            results.append(
+                TaskData(
+                    id=record["id"],
+                    infer_args=record.get("infer_args") or {},
+                    messages=[{}] * len(record.get("messages") or []),
+                    tools=None,
+                    finish_reason=record.get("finish_reason", ""),
+                    input_tokens=record.get("input_tokens", 0),
+                    output_tokens=record.get("output_tokens", 0),
+                    total_tokens=record.get("total_tokens", 0),
+                    metric=record.get("metric", -1.0),
+                    others={},
+                )
+            )
+    if torn:
+        print(f"[load_jsonl_results] {path}: skipped {torn} unusable line(s)")
+    return results
+
+
 async def save_to_file(queue: asyncio.Queue, file_path: str, create_new=False):
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
     if create_new and os.path.exists(file_path):
         shutil.move(file_path, file_path + ".bak")
+    elif os.path.exists(file_path):
+        # Appending after a killed run would glue the first new record onto its torn last
+        # line: the new line stays unparsable, and its sample looks unfinished again on
+        # the next resume.
+        truncate_torn_tail(file_path)
     cached = []
     last_save_time = time.time()
     async with aiofiles.open(file_path, "a", encoding="utf-8") as f:
@@ -187,6 +265,9 @@ class EvalRunner:
         self.datasets = datasets
         self.work_dir = work_dir
         self.resume_enabled = resume
+        # Records already on disk in earlier runs, kept for the summary only.
+        self._resumed_records: dict[str, list[TaskData]] = {}
+        self._resumed_counts: dict[str, int] = {}
         self.logger = get_logger(path=self.work_dir + "/eval.log", force_recreate=True)
 
     async def _run_eval_item(self, task_item: TaskItem):
@@ -205,17 +286,34 @@ class EvalRunner:
 
     def _load_resumed_data(self):
         resumed = {}
+        self._resumed_records = {}
+        self._resumed_counts = {}
         if not self.resume_enabled or not self.work_dir:
             return resumed
         for dataset in self.datasets:
-            resume_path = os.path.join(self.work_dir, f"{dataset.config.name}.jsonl")
-            if os.path.exists(resume_path):
-                # Ids only, streamed: materialising the records first cost ~40 GB at 94k lines.
-                resumed[dataset.config.name] = load_jsonl_ids(resume_path)
-                self.logger.info(f"Resuming from {resume_path} with {len(resumed[dataset.config.name])} items")
-        # Samples skipped by resume never reach ds_results, so the end-of-run
-        # "failed" count has to subtract them or it reports every finished id.
-        self._resumed_counts = {name: len(ids) for name, ids in resumed.items()}
+            name = dataset.config.name
+            resume_path = os.path.join(self.work_dir, f"{name}.jsonl")
+            if not os.path.exists(resume_path):
+                continue
+            records = load_jsonl_results(resume_path)
+            wanted = {item.task_data.id for item in dataset}
+            skipped_from_file = {r.id for r in records} - wanted
+            kept = []
+            seen = set()
+            for record in records:
+                if record.id in wanted and record.id not in seen:
+                    seen.add(record.id)
+                    kept.append(record)
+            if skipped_from_file:
+                self.logger.warning(
+                    f"{resume_path}: {len(skipped_from_file)} finished id(s) are not in this "
+                    f"dataset any more (config changed?); ignoring them"
+                )
+            if kept:
+                resumed[name] = seen
+                self._resumed_records[name] = kept
+                self._resumed_counts[name] = len(kept)
+                self.logger.info(f"Resuming from {resume_path} with {len(kept)} items")
         return resumed
 
     async def run(self, semaphore):
@@ -280,13 +378,16 @@ class EvalRunner:
             for dataset in self.datasets:
                 name = dataset.config.name
                 origin_num = len(dataset)
-                valid = [r for r in ds_results[name] if r is not None]
-                resumed_num = getattr(self, "_resumed_counts", {}).get(name, 0)
-                failed_num = origin_num - len(valid) - resumed_num
+                fresh = [r for r in ds_results[name] if r is not None]
+                # Samples skipped by a resume are finished work: the metric has to cover
+                # them too, or a run that resumes reports only the remainder.
+                resumed = self._resumed_records.get(name, [])
+                valid = resumed + fresh
+                failed_num = origin_num - len(valid)
                 if failed_num > 0:
                     self.logger.info(
                         f"Warning: {failed_num} samples failed during evaluation of {name} "
-                        f"({resumed_num} skipped as already done, {len(valid)} fresh results)."
+                        f"({len(resumed)} already on disk, {len(fresh)} re-run here)."
                     )
                 summary = dataset.summary(valid)
                 results.append(summary)
