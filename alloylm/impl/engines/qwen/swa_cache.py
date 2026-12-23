@@ -202,7 +202,7 @@ class SwaCacheManager(Cache):
         num_layers=32,
         num_head=32,
         head_dim=128,
-        window_size=(4096,),
+        window_size: int = 4096,
         block_size=16,
         memory_usage=0.8,
         pad_size=8,
@@ -214,7 +214,9 @@ class SwaCacheManager(Cache):
         self.num_layer = num_layers
         self.num_head = num_head
         self.head_dim = head_dim
-        self.window_size = next(iter(window_size))
+        # How many keys a query attends to, itself included: the same count as
+        # `qwen2_modeling2.sliding_window_of`, with -1 for full attention.
+        self.window_size = window_size
         self.block_size = block_size
         self.memory_usage = memory_usage
         self.pad_size = pad_size
@@ -237,7 +239,7 @@ class SwaCacheManager(Cache):
             return
         self.total_num_blocks = self.guess_num_block(memory_usage=self.memory_usage) // self.num_layer // 2
         assert self.total_num_blocks > 0, "Not enough memory to allocate any cache block. increase memory_usage "
-        if self.window_size == -1:
+        if self.window_size <= 0:
             self.max_batch_size = (
                 (self.total_num_blocks * self.block_size)
                 // max(self.block_size, 4096)
@@ -249,7 +251,7 @@ class SwaCacheManager(Cache):
                 (self.total_num_blocks * self.block_size) // self.window_size // self.pad_size * self.pad_size
             )
         self.max_batch_size = min(self.max_batch_size, 512)
-        if self.window_size == -1:
+        if self.window_size <= 0:
             self.max_length = self.total_num_blocks * self.block_size
         else:
             self.max_length = 1000**3  # no length limitation for window attention
@@ -400,7 +402,7 @@ class SwaCacheManager(Cache):
         self.free_blocks.update(session.release_forwarded())
 
     def release_cache_for_swa(self, session: AttentionDeviceSession):
-        if self.window_size != -1:
+        if self.window_size > 0:
             max_cache_size = self.window_size - 1
             if session.cached_num - max_cache_size >= self.block_size:
                 num_release = (session.cached_num - max_cache_size) // self.block_size

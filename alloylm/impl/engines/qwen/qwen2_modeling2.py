@@ -218,6 +218,26 @@ class QwenRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
+def sliding_window_of(config, layer_idx: int) -> int | None:
+    """How many keys one query of this layer attends to (itself included), or
+    None when the layer attends to the whole prefix.
+
+    `window_size` on the model config is written onto `use_sliding_window` and
+    `sliding_window` in `FSDPQwen2ForCausalLM.from_pretrained`, and a checkpoint may
+    also carry per-layer `layer_types` (`sliding_attention` / `full_attention`). A
+    window applies only when the config turns sliding attention on and names a size,
+    and then only to the layers `layer_types` marks sliding -- all of them when the
+    config has no layer types. This is the one place the question is answered.
+    """
+    window = getattr(config, "sliding_window", None)
+    if window is None or not getattr(config, "use_sliding_window", False):
+        return None
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is not None and layer_types[layer_idx] != "sliding_attention":
+        return None
+    return window
+
+
 class Qwen2Attention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper."""
 
@@ -245,11 +265,7 @@ class Qwen2Attention(nn.Module):
         self.k_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=qkv_bias)
         self.v_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=qkv_bias)
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=o_bias)
-        self.sliding_window = (
-            config.sliding_window
-            if hasattr(config, "layer_types") and config.layer_types[layer_idx] == "sliding_attention"
-            else None
-        )
+        self.sliding_window = sliding_window_of(config, layer_idx)
 
     def forward(
         self,
@@ -338,10 +354,8 @@ class Qwen2Attention(nn.Module):
         sequence_parallel_mesh: DeviceMesh | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor] | None]:
-        if self.config.use_sliding_window and getattr(self.config, "sliding_window", None) is not None:
-            window_size = (self.config.sliding_window - 1, self.config.sliding_window - 1)
-        else:
-            window_size = (None, None)
+        window = self.sliding_window
+        window_size = (window - 1, window - 1) if window else (None, None)
         if sequence_parallel_mesh and sequence_parallel_mesh.size() > 1:
             # sp, each rank compute only a part of heads
             sp_size = sequence_parallel_mesh.size()
@@ -454,7 +468,7 @@ class Qwen2DecoderLayer(GradientCheckpointingLayer):
             self.mlp = Qwen2MLP(config)
         self.input_layernorm = QwenRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = QwenRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attention_type = config.layer_types[layer_idx] if hasattr(config, "layer_types") else "full_attention"
+        self.attention_type = "sliding_attention" if sliding_window_of(config, layer_idx) else "full_attention"
 
     def forward(
         self,
@@ -578,9 +592,7 @@ class Qwen2Model(nn.Module):
         )
         self.rotary_emb = Qwen2RotaryEmbedding(config=config)
         self.gradient_checkpointing = False
-        self.has_sliding_layers = (
-            "sliding_attention" in self.config.layer_types if hasattr(self.config, "layer_types") else False
-        )
+        self.has_sliding_layers = any(sliding_window_of(self.config, i) for i in range(self.config.num_hidden_layers))
 
         # Initialize weights and apply final processing
 
@@ -648,22 +660,15 @@ class FSDPQwen2ForCausalLM(Qwen2ForCausalLM, AlloyLMModel):
 
         self.gathered = False
 
-    def apply_swa_config(self):
-        """Add per-layer sliding window sizes (ws) to config for SWA engine."""
-        config = self.config
-        ws = []
-        if hasattr(config, "layer_types"):
-            for layer_type in config.layer_types:
-                if layer_type == "full_attention":
-                    ws.append(-1)
-                else:
-                    ws.append(config.sliding_window)
-        else:
-            if config.use_sliding_window:
-                ws = [config.sliding_window] * config.num_hidden_layers
-            else:
-                ws = [-1] * config.num_hidden_layers
-        config.ws = ws
+    def infer_window_size(self) -> int:
+        """The window the infer kernels take, -1 for full attention: one plan
+        covers every layer, so they get the first layer's."""
+        return sliding_window_of(self.config, 0) or -1
+
+    def infer_window_left(self) -> int:
+        """The keys a query sees on its left: the window minus itself, -1 for full attention."""
+        window = self.infer_window_size()
+        return window - 1 if window > 0 else -1
 
     # forward and train
 
@@ -763,12 +768,11 @@ class FSDPQwen2ForCausalLM(Qwen2ForCausalLM, AlloyLMModel):
 
         linear_flops = 6 * num_tokens * (config.num_hidden_layers * layer_weights + hidden_size * config.vocab_size)
 
-        # Flash attention only evaluates the causal region. Sliding-attention
-        # layers additionally cap the number of attended keys per query.
-        layer_types = getattr(config, "layer_types", ["full_attention"] * config.num_hidden_layers)
+        # Flash attention only evaluates the causal region; a sliding layer caps how
+        # many keys a query attends to (`sliding_window_of`).
         attention_flops = 0
         for layer_idx in range(config.num_hidden_layers):
-            window = config.sliding_window if layer_types[layer_idx] == "sliding_attention" else None
+            window = sliding_window_of(config, layer_idx)
             attended_pairs = 0
             for seqlen in seqlens:
                 if window is None or seqlen <= window:
@@ -1068,12 +1072,11 @@ class FSDPQwen2ForCausalLM(Qwen2ForCausalLM, AlloyLMModel):
         return -1 if real_vocab_size == self.config.vocab_size else real_vocab_size
 
     def create_cache(self, memory_usage=0.8, use_cuda_graph=True) -> SwaCacheManager:
-        self.apply_swa_config()
         return SwaCacheManager(
             num_layers=self.config.num_hidden_layers,
             num_head=self.config.num_key_value_heads,
             head_dim=getattr(self.config, "head_dim", self.config.hidden_size // self.config.num_attention_heads),
-            window_size=self.config.ws,
+            window_size=self.infer_window_size(),
             memory_usage=memory_usage,
             pad_size=8,
             device="cuda",
@@ -1098,7 +1101,7 @@ class FSDPQwen2ForCausalLM(Qwen2ForCausalLM, AlloyLMModel):
             head_dim_qk=attention_args.kv_cache.shape[-1],
             page_size=cache.block_size,
             causal=True,
-            window_left=self.config.ws[0] - 1 if self.config.use_sliding_window else -1,
+            window_left=self.infer_window_left(),
             q_data_type=attention_args.kv_cache.dtype,
             kv_data_type=attention_args.kv_cache.dtype,
         )
@@ -1133,7 +1136,7 @@ class FSDPQwen2ForCausalLM(Qwen2ForCausalLM, AlloyLMModel):
             num_kv_heads=attention_args.kv_cache.shape[-2],
             head_dim=attention_args.kv_cache.shape[-1],
             page_size=cache.block_size,
-            window_left=self.config.ws[0] - 1 if self.config.use_sliding_window else -1,
+            window_left=self.infer_window_left(),
             q_data_type=attention_args.kv_cache.dtype,
             kv_data_type=attention_args.kv_cache.dtype,
             seq_lens=attention_args.num_cache_tokens,

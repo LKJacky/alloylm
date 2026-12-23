@@ -139,12 +139,11 @@ class TestQwenModel(CudaAsyncTestCase):
         with torch.no_grad():
             expected_logits = self.model(input_ids, position_ids=position_ids)[:, -1]
 
-        self.model.apply_swa_config()
         cache = SwaCacheManager(
             num_layers=self.model.config.num_hidden_layers,
             num_head=self.model.config.num_key_value_heads,
             head_dim=self.model.config.head_dim,
-            window_size=self.model.config.ws,
+            window_size=self.model.infer_window_size(),
             block_size=256,
             memory_usage=0.01,
             device="cuda",
@@ -190,12 +189,11 @@ class TestQwenModel(CudaAsyncTestCase):
         ).input_ids.cuda()
 
         self.model.eval()
-        self.model.apply_swa_config()
         cache = SwaCacheManager(
             num_layers=self.model.config.num_hidden_layers,
             num_head=self.model.config.num_key_value_heads,
             head_dim=self.model.config.head_dim,
-            window_size=self.model.config.ws,
+            window_size=self.model.infer_window_size(),
             block_size=256,
             memory_usage=0.01,
             device="cuda",
