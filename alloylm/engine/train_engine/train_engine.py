@@ -424,8 +424,10 @@ class TrainEngine:
         """
         self.patched_llm.train()
         micro_batch = []
+        data_t0 = time.time()
         for i in range(num_micro_steps):
             micro_batch.append(next(self.sft_data_iter))
+        data_time = time.time() - data_t0  # reading and packing the step's batches, before any compute
 
         # total number of supervised tokens in this step (reduced across dp ranks)
         with torch.no_grad():
@@ -444,7 +446,7 @@ class TrainEngine:
             total_flops = total_flops.item()
         if total_tokens == 0:
             self.logger.warning("No supervised tokens in this step, skipping.")
-            return {"loss": 0.0, "grad_norm": 0.0, "num_tokens": 0, "tgs": 0, "mfu": 0.0}
+            return {"loss": 0.0, "grad_norm": 0.0, "num_tokens": 0, "tgs": 0, "mfu": 0.0, "data_time": data_time}
 
         torch.cuda.synchronize()
         step_t0 = time.time()
@@ -509,6 +511,7 @@ class TrainEngine:
             f"mfu: {mfu:.2%}  "
             f"tokens: {int(total_tokens_with_input)}  "
             f"time: {step_time:.2f}s  "
+            f"data: {data_time:.2f}s  "
             f"Mem: {torch.cuda.max_memory_allocated() / 1024**3:.1f} G"
         )
 
@@ -520,6 +523,7 @@ class TrainEngine:
             "num_tokens": int(total_tokens_with_input),
             "tgs": tgs,
             "mfu": mfu,
+            "data_time": data_time,
         }
 
     @torch.no_grad()
