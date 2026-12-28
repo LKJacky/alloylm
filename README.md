@@ -104,6 +104,59 @@ Use `--resume` to continue from JSONL results already present in the work
 directory. Each dataset writes its samples to `<dataset-name>.jsonl`, and the
 combined metrics are written to `result.json`.
 
+### Evaluation infrastructure
+
+The workspace's evaluation infrastructure lives under
+`exps/infra/infra/eval/`.
+
+- `alloylm_eval.py` builds and launches AlloyLM's SPMD inference engine in the
+  evaluation process (`SPMDActor` / `SPMDInfer`), points the config at the
+  engine URL, and runs `run_eval`. The engine uses `WORLD_SIZE * RESOURCE_GPU`
+  workers; if `--concurrency` is omitted, concurrency is set to the sum of the
+  engine's maximum infer batch sizes.
+- `run_eval.sh` is the local entry point. It activates
+  `/root/venvs/alloylm` and `exps/infra/cloudml/orion_env.sh`, sets
+  `HF_HUB_OFFLINE=1`, and runs `alloylm_eval.py`:
+
+```bash
+cd exps/infra/infra/eval
+./run_eval.sh configs/datasets/longbench.py /path/to/hf [CONCURRENCY] [RESUME]
+```
+
+  `EVAL_CONFIG` is a `.py` under this eval directory (for example
+  `configs/datasets/longbench.py`, `configs/datasets/fast_long_context.py`, or
+  `configs/tasks/os.py`) or an importable module path. The work directory is
+  always `<MODEL>/eval/<config_name>`. `CONCURRENCY=0` lets the engine choose;
+  `RESUME=1` passes `--resume`.
+
+- `run_eval_cloudml.sh` submits the same evaluation to CloudML (one 8-GPU
+  `huoshan` node by default):
+
+```bash
+./run_eval_cloudml.sh configs/datasets/longbench.py /path/to/hf \
+  [NODES] [RESUME] [CONCURRENCY] [ENV=VAL ...]
+```
+
+  The work directory is again `<MODEL>/eval/<config_name>`. Extra `KEY=VAL`
+  arguments (or `EXTRA_ENV="KEY=VAL ..."`) are forwarded to the job through
+  `launch_ray env`.
+
+The long-context task config `configs/tasks/os.py` reads `USE_FAST_DATASET`,
+`THINK`, `TEMPERATURE`, `TOP_K`, `MAX_TOKENS`, `EVAL_EXTRA_BODY`, `CONCURRENCY`,
+and endpoint / judge settings (`OPENAI_API_BASE`, `EVAL_MODEL`, `OPENAI_API_KEY`,
+`JUDGE_API_BASE`, `JUDGE_MODEL`, `JUDGE_API_KEY`) from the environment.
+
+A work directory contains:
+
+- `<dataset-name>.jsonl`: one result per line, flushed during the run and used
+  by `--resume`.
+- `result.json`: combined per-dataset metrics.
+- `eval.log`: evaluation runner log.
+- `infer_rank*.log`: per-rank engine logs when using `alloylm_eval.py`.
+
+`exps/agent_memory/lk_pipelines/full_eval.py` is a full example that runs the os
+baseline alongside the agent-based evaluation methods in one work directory.
+
 ## RL training
 
 An RL configuration module must provide a `get_trainer()` function. The
